@@ -7,6 +7,11 @@ const statusText = document.getElementById("status");
 
 let files = [];
 
+// ELC-02対応仕様
+const TARGET_SAMPLE_RATE = 44100;
+const TARGET_CHANNELS = 2;
+const TARGET_BIT_DEPTH = 16;
+
 function formatSize(bytes) {
   if (bytes < 1024 * 1024) {
     return (bytes / 1024).toFixed(1) + " KB";
@@ -68,35 +73,32 @@ function renderFiles() {
   convertButton.disabled = files.length === 0;
 }
 
-fileInput.addEventListener("change", event => {
-  addFiles(event.target.files);
-  fileInput.value = "";
-});
+// 指定した周波数にリサンプリング
+function resampleAudio(buffer, targetSampleRate) {
+  const duration = buffer.duration;
+  const targetLength = Math.ceil(duration * targetSampleRate);
 
-["dragenter", "dragover"].forEach(eventName => {
-  dropZone.addEventListener(eventName, event => {
-    event.preventDefault();
-    dropZone.classList.add("dragover");
-  });
-});
+  const offlineContext = new OfflineAudioContext(
+    TARGET_CHANNELS,
+    targetLength,
+    targetSampleRate
+  );
 
-["dragleave", "drop"].forEach(eventName => {
-  dropZone.addEventListener(eventName, event => {
-    event.preventDefault();
-    dropZone.classList.remove("dragover");
-  });
-});
+  const source = offlineContext.createBufferSource();
+  source.buffer = buffer;
+  source.connect(offlineContext.destination);
+  source.start(0);
 
-dropZone.addEventListener("drop", event => {
-  addFiles(event.dataTransfer.files);
-});
+  return offlineContext.startRendering();
+}
 
+// 16bit PCM WAVに変換
 function audioBufferToWav(buffer) {
-  const channels = buffer.numberOfChannels;
-  const sampleRate = buffer.sampleRate;
+  const channels = TARGET_CHANNELS;
+  const sampleRate = TARGET_SAMPLE_RATE;
   const samples = buffer.length;
 
-  const bytesPerSample = 2;
+  const bytesPerSample = TARGET_BIT_DEPTH / 8;
   const dataSize = samples * channels * bytesPerSample;
 
   const arrayBuffer = new ArrayBuffer(44 + dataSize);
@@ -108,20 +110,28 @@ function audioBufferToWav(buffer) {
     }
   }
 
+  // WAVヘッダー
   writeString(0, "RIFF");
   view.setUint32(4, 36 + dataSize, true);
   writeString(8, "WAVE");
+
   writeString(12, "fmt ");
   view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
+  view.setUint16(20, 1, true); // PCM
   view.setUint16(22, channels, true);
   view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * channels * bytesPerSample, true);
+  view.setUint32(
+    28,
+    sampleRate * channels * bytesPerSample,
+    true
+  );
   view.setUint16(32, channels * bytesPerSample, true);
-  view.setUint16(34, 16, true);
+  view.setUint16(34, TARGET_BIT_DEPTH, true);
+
   writeString(36, "data");
   view.setUint32(40, dataSize, true);
 
+  // 音声データ
   const channelData = Array.from(
     { length: channels },
     (_, channel) => buffer.getChannelData(channel)
@@ -131,7 +141,11 @@ function audioBufferToWav(buffer) {
 
   for (let i = 0; i < samples; i++) {
     for (let channel = 0; channel < channels; channel++) {
-      const sample = Math.max(-1, Math.min(1, channelData[channel][i]));
+      const sample = Math.max(
+        -1,
+        Math.min(1, channelData[channel][i])
+      );
+
       const value = sample < 0
         ? sample * 32768
         : sample * 32767;
@@ -141,7 +155,9 @@ function audioBufferToWav(buffer) {
     }
   }
 
-  return new Blob([arrayBuffer], { type: "audio/wav" });
+  return new Blob([arrayBuffer], {
+    type: "audio/wav"
+  });
 }
 
 async function convertFile(file) {
@@ -149,15 +165,25 @@ async function convertFile(file) {
 
   try {
     const data = await file.arrayBuffer();
+
+    // MP3を読み込む
     const audioBuffer = await audioContext.decodeAudioData(data);
 
-    const wavBlob = audioBufferToWav(audioBuffer);
+    // 44.1kHz・ステレオに変換
+    const resampledBuffer = await resampleAudio(
+      audioBuffer,
+      TARGET_SAMPLE_RATE
+    );
+
+    // WAVを書き出す
+    const wavBlob = audioBufferToWav(resampledBuffer);
 
     const url = URL.createObjectURL(wavBlob);
     const link = document.createElement("a");
 
     link.href = url;
-    link.download = file.name.replace(/\.mp3$/i, "") + ".wav";
+    link.download =
+      file.name.replace(/\.mp3$/i, "") + ".wav";
 
     document.body.appendChild(link);
     link.click();
@@ -171,6 +197,7 @@ async function convertFile(file) {
   }
 }
 
+// 変換ボタン
 convertButton.addEventListener("click", async () => {
   if (!files.length) return;
 
@@ -197,4 +224,29 @@ convertButton.addEventListener("click", async () => {
     `完了：${completed}件 / 失敗：${failed}件`;
 
   convertButton.disabled = false;
+});
+
+// ファイル選択
+fileInput.addEventListener("change", event => {
+  addFiles(event.target.files);
+  fileInput.value = "";
+});
+
+// ドラッグ＆ドロップ
+["dragenter", "dragover"].forEach(eventName => {
+  dropZone.addEventListener(eventName, event => {
+    event.preventDefault();
+    dropZone.classList.add("dragover");
+  });
+});
+
+["dragleave", "drop"].forEach(eventName => {
+  dropZone.addEventListener(eventName, event => {
+    event.preventDefault();
+    dropZone.classList.remove("dragover");
+  });
+});
+
+dropZone.addEventListener("drop", event => {
+  addFiles(event.dataTransfer.files);
 });
